@@ -7,14 +7,13 @@
 
 require_once __DIR__ . '/response.php';
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/secrets.php';
 
-// GANTI string ini dengan acak panjang milikmu sendiri sebelum demo.
-const AUTH_SECRET = 'ganti-dengan-string-rahasia-panjang-medqueue-2026';
-const TOKEN_TTL   = 60 * 60 * 24 * 7; // 7 hari
+const TOKEN_TTL = 60 * 60 * 24 * 7; // 7 hari
 
 function issueToken(int $userId): string {
     $payload = $userId . '|' . (time() + TOKEN_TTL);
-    $sig = hash_hmac('sha256', $payload, AUTH_SECRET);
+    $sig = hash_hmac('sha256', $payload, MEDQUEUE_AUTH_SECRET);
     return rtrim(strtr(base64_encode($payload), '+/', '-_'), '=') . '.' . $sig;
 }
 
@@ -34,7 +33,7 @@ function verifyToken(string $token): ?int {
     if (count($parts) !== 2) return null;
     $payload = base64_decode(strtr($parts[0], '-_', '+/'), true);
     if ($payload === false) return null;
-    $expected = hash_hmac('sha256', $payload, AUTH_SECRET);
+    $expected = hash_hmac('sha256', $payload, MEDQUEUE_AUTH_SECRET);
     if (!hash_equals($expected, $parts[1])) return null;
     [$userId, $exp] = array_pad(explode('|', $payload), 2, null);
     if (!ctype_digit((string)$userId) || (int)$exp < time()) return null;

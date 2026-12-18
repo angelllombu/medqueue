@@ -16,3 +16,10 @@ app/android/local.properties
 
 # Lain-lain
 *.log
+
+# File lokal dan arsip audit
+MedQueue_Final_Audit.zip
+*.backup
+
+# Konfigurasi lokal
+backend/config/secrets.php
