@@ -82,11 +82,14 @@ INSERT INTO doctors (name, specialization) VALUES
 ('drg. Sari Wulandari', 'Gigi'),
 ('dr. Budi Santoso',  'Umum');
 
--- Jadwal contoh: 7 hari ke depan, dihitung dari saat import
+-- Jadwal contoh: HARI INI sampai 6 hari ke depan, dihitung dari saat import
 INSERT INTO schedules (doctor_id, date, time, quota) VALUES
+(1, CURDATE(),                  '09:00:00', 5),
+(2, CURDATE(),                  '13:00:00', 3),
 (1, CURDATE() + INTERVAL 1 DAY, '09:00:00', 5),
 (2, CURDATE() + INTERVAL 1 DAY, '10:00:00', 3),
 (3, CURDATE() + INTERVAL 2 DAY, '09:00:00', 5),
 (1, CURDATE() + INTERVAL 3 DAY, '13:00:00', 5),
-(2, CURDATE() + INTERVAL 4 DAY, '09:30:00', 4),
-(3, CURDATE() + INTERVAL 5 DAY, '14:00:00', 5);
+(2, CURDATE() + INTERVAL 4 DAY, '09:30:00', 1),
+(3, CURDATE() + INTERVAL 5 DAY, '14:00:00', 5),
+(1, CURDATE() + INTERVAL 6 DAY, '09:00:00', 5);

@@ -1,0 +1,879 @@
+MEDQUEUE - AUDIT SERVICE DAN DATABASE
+
+========================================
+FILE: app\lib\services\api_service.dart
+========================================
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:http/http.dart' as http;
+
+import '../core/constants.dart';
+import 'app_exception.dart';
+
+class ApiService {
+  static const Duration _timeout = Duration(seconds: 20);
+
+  Uri _uri(String path) {
+    final cleanPath = path.startsWith('/') ? path.substring(1) : path;
+    return Uri.parse('${AppConstants.baseUrl}/$cleanPath');
+  }
+
+  Map<String, String> _headers({String? token}) {
+    return {
+      'Accept': 'application/json',
+      'Content-Type': 'application/json',
+      if (token != null && token.isNotEmpty) 'X-Auth-Token': token,
+    };
+  }
+
+  dynamic _handleResponse(http.Response response) {
+    Map<String, dynamic> result;
+
+    try {
+      result = jsonDecode(response.body) as Map<String, dynamic>;
+    } catch (_) {
+      throw AppException(
+        'Respons server tidak valid. Periksa konfigurasi PHP API.',
+      );
+    }
+
+    if (response.statusCode < 200 ||
+        response.statusCode >= 300 ||
+        result['success'] != true) {
+      throw AppException(result['message']?.toString() ?? 'Permintaan gagal.');
+    }
+
+    return result['data'];
+  }
+
+  Future<dynamic> get(String path, {String? token}) async {
+    try {
+      final response = await http
+          .get(_uri(path), headers: _headers(token: token))
+          .timeout(_timeout);
+
+      return _handleResponse(response);
+    } on TimeoutException {
+      throw AppException('Koneksi ke server terlalu lama.');
+    } on http.ClientException {
+      throw AppException('Tidak dapat terhubung ke server.');
+    }
+  }
+
+  Future<dynamic> post(
+    String path, {
+    Map<String, dynamic> body = const {},
+    String? token,
+  }) async {
+    try {
+      final response = await http
+          .post(
+            _uri(path),
+            headers: _headers(token: token),
+            body: jsonEncode(body),
+          )
+          .timeout(_timeout);
+
+      return _handleResponse(response);
+    } on TimeoutException {
+      throw AppException('Koneksi ke server terlalu lama.');
+    } on http.ClientException {
+      throw AppException('Tidak dapat terhubung ke server.');
+    }
+  }
+}
+
+========================================
+FILE: app\lib\services\appointment_service.dart
+========================================
+import 'package:sqflite/sqflite.dart';
+
+import '../core/format.dart';
+import '../data/app_database.dart';
+import '../data/session.dart';
+import '../models/appointment.dart';
+import 'app_exception.dart';
+
+class AppointmentService {
+  final Session session;
+  AppointmentService(this.session);
+
+  // Booking: semua pemeriksaan + simpan appointment + buat nomor antrean
+  // dalam SATU transaksi, jadi tidak ada nomor kembar.
+  Future<Map<String, dynamic>> create(int scheduleId) async {
+    final me = requirePatient(session);
+    final db = await AppDatabase.instance.db;
+
+    return db.transaction<Map<String, dynamic>>((txn) async {
+      final pr = await txn.query('patients',
+          columns: ['id'], where: 'user_id = ?', whereArgs: [me.id]);
+      if (pr.isEmpty) throw AppException('Data pasien tidak ditemukan.');
+      final patientId = toInt(pr.first['id']);
+
+      final sr = await txn.rawQuery('''
+        SELECT s.date, s.time, s.quota, d.name AS doctor_name
+          FROM schedules s JOIN doctors d ON d.id = s.doctor_id
+         WHERE s.id = ?''', [scheduleId]);
+      if (sr.isEmpty) throw AppException('Jadwal tidak ditemukan.');
+      final s = sr.first;
+
+      if ((s['date'] as String).compareTo(apiDate(DateTime.now())) < 0) {
+        throw AppException('Tanggal jadwal sudah lewat.');
+      }
+
+      final duplicate = Sqflite.firstIntValue(await txn.rawQuery(
+              "SELECT COUNT(*) FROM appointments WHERE schedule_id = ? AND patient_id = ? AND status <> 'cancelled'",
+              [scheduleId, patientId])) ??
+          0;
+      if (duplicate > 0) throw AppException('Kamu sudah booking jadwal ini.');
+
+      final taken = Sqflite.firstIntValue(await txn.rawQuery(
+              "SELECT COUNT(*) FROM appointments WHERE schedule_id = ? AND status <> 'cancelled'",
+              [scheduleId])) ??
+          0;
+      if (taken >= toInt(s['quota'])) {
+        throw AppException('Kuota jadwal ini sudah penuh.');
+      }
+
+      // Nomor dihitung dari semua antrean (termasuk yang batal) supaya tidak kembar
+      final count = Sqflite.firstIntValue(await txn.rawQuery(
+              'SELECT COUNT(*) FROM queues q JOIN appointments a ON a.id = q.appointment_id WHERE a.schedule_id = ?',
+              [scheduleId])) ??
+          0;
+      final number = 'A${(count + 1).toString().padLeft(3, '0')}';
+
+      final appointmentId = await txn.insert('appointments',
+          {'patient_id': patientId, 'schedule_id': scheduleId, 'status': 'booked'});
+      await txn.insert('queues', {
+        'appointment_id': appointmentId,
+        'queue_number': number,
+        'status': 'waiting',
+      });
+
+      return {
+        'appointment_id': appointmentId,
+        'queue_number': number,
+        'status': 'booked',
+        'doctor_name': s['doctor_name'],
+        'date': s['date'],
+        'time': s['time'],
+      };
+    });
+  }
+
+  Future<void> cancel(int appointmentId) async {
+    final me = requireLogin(session);
+    final db = await AppDatabase.instance.db;
+
+    final rows = await db.rawQuery('''
+      SELECT a.status, p.user_id, q.status AS queue_status
+        FROM appointments a
+        JOIN patients p ON p.id = a.patient_id
+        LEFT JOIN queues q ON q.appointment_id = a.id
+       WHERE a.id = ?''', [appointmentId]);
+
+    // Pasien hanya boleh membatalkan miliknya sendiri
+    if (rows.isEmpty ||
+        (!me.isAdmin && toInt(rows.first['user_id']) != me.id)) {
+      throw AppException('Booking tidak ditemukan.');
+    }
+    final row = rows.first;
+    if (row['status'] != 'booked') {
+      throw AppException('Hanya booking berstatus booked yang bisa dibatalkan.');
+    }
+    if (row['queue_status'] == 'called') {
+      throw AppException('Antrean sedang dipanggil, tidak bisa dibatalkan.');
+    }
+
+    await db.transaction((txn) async {
+      await txn.update('appointments', {'status': 'cancelled'},
+          where: 'id = ?', whereArgs: [appointmentId]);
+      await txn.update('queues', {'status': 'skipped'},
+          where: 'appointment_id = ?', whereArgs: [appointmentId]);
+    });
+  }
+
+  // Pasien: hanya miliknya. Admin: semua, boleh difilter.
+  Future<List<Appointment>> read(
+      {String? date, int? doctorId, int? patientId}) async {
+    final me = requireLogin(session);
+    final db = await AppDatabase.instance.db;
+
+    final where = <String>[];
+    final args = <Object?>[];
+    if (me.isAdmin) {
+      if (date != null) {
+        where.add('s.date = ?');
+        args.add(date);
+      }
+      if (doctorId != null) {
+        where.add('s.doctor_id = ?');
+        args.add(doctorId);
+      }
+      if (patientId != null) {
+        where.add('a.patient_id = ?');
+        args.add(patientId);
+      }
+    } else {
+      where.add('p.user_id = ?');
+      args.add(me.id);
+    }
+
+    final rows = await db.rawQuery('''
+      SELECT a.id, a.schedule_id, a.status, p.name AS patient_name,
+             d.name AS doctor_name, d.specialization, s.date, s.time,
+             q.queue_number, q.status AS queue_status
+        FROM appointments a
+        JOIN patients p  ON p.id = a.patient_id
+        JOIN schedules s ON s.id = a.schedule_id
+        JOIN doctors d   ON d.id = s.doctor_id
+        LEFT JOIN queues q ON q.appointment_id = a.id
+        ${where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}'}
+       ORDER BY s.date DESC, s.time, q.id''', args);
+    return rows.map(Appointment.fromJson).toList();
+  }
+}
+
+========================================
+FILE: app\lib\services\auth_service.dart
+========================================
+import '../data/session.dart';
+import '../models/user.dart';
+import 'api_service.dart';
+import 'app_exception.dart';
+
+final _phoneRule = RegExp(r'^\+?[0-9]{8,15}$');
+
+class AuthService {
+  final Session session;
+  final ApiService api = ApiService();
+
+  AuthService(this.session);
+
+  Future<User> login(String username, String password) async {
+    if (username.isEmpty || password.isEmpty) {
+      throw AppException('Username dan password wajib diisi.');
+    }
+
+    final data = await api.post(
+      'auth/login.php',
+      body: {'username': username, 'password': password},
+    );
+
+    final result = Map<String, dynamic>.from(data as Map);
+    final userData = Map<String, dynamic>.from(result['user'] as Map);
+
+    session.token = result['token']?.toString();
+    session.patientId = result['patient_id'] == null
+        ? null
+        : int.tryParse(result['patient_id'].toString());
+
+    userData['phone'] = result['phone'] ?? '';
+
+    final user = User.fromJson(userData);
+    session.user = user;
+
+    return user;
+  }
+
+  Future<void> register(
+    String name,
+    String username,
+    String password,
+    String phone,
+  ) async {
+    if (name.trim().isEmpty || username.trim().isEmpty || password.isEmpty) {
+      throw AppException('Nama, username, dan password wajib diisi.');
+    }
+
+    if (password.length < 6) {
+      throw AppException('Password minimal 6 karakter.');
+    }
+
+    if (!RegExp(r'^[A-Za-z0-9_.]{3,50}$').hasMatch(username.trim())) {
+      throw AppException(
+        'Username 3-50 karakter: huruf, angka, titik, atau underscore.',
+      );
+    }
+
+    if (phone.isNotEmpty && !_phoneRule.hasMatch(phone)) {
+      throw AppException('Nomor HP tidak valid (8-15 angka).');
+    }
+
+    await api.post(
+      'auth/register.php',
+      body: {
+        'name': name.trim(),
+        'username': username.trim(),
+        'password': password,
+        'phone': phone.trim(),
+      },
+    );
+  }
+
+  Future<User> updateProfile(String name, String phone) async {
+    requireLogin(session);
+
+    if (session.token == null) {
+      throw AppException('Sesi login tidak ditemukan. Silakan login ulang.');
+    }
+
+    if (name.trim().isEmpty) {
+      throw AppException('Nama wajib diisi.');
+    }
+
+    if (phone.isNotEmpty && !_phoneRule.hasMatch(phone)) {
+      throw AppException('Nomor HP tidak valid (8-15 angka).');
+    }
+
+    final data = await api.post(
+      'auth/update_profile.php',
+      token: session.token,
+      body: {'name': name.trim(), 'phone': phone.trim()},
+    );
+
+    final userData = Map<String, dynamic>.from(data as Map);
+    userData['phone'] ??= '';
+
+    final user = User.fromJson(userData);
+    session.user = user;
+
+    return user;
+  }
+
+  Future<void> changePassword(String oldPassword, String newPassword) async {
+    requireLogin(session);
+
+    if (session.token == null) {
+      throw AppException('Sesi login tidak ditemukan. Silakan login ulang.');
+    }
+
+    if (oldPassword.isEmpty || newPassword.isEmpty) {
+      throw AppException('Password lama dan baru wajib diisi.');
+    }
+
+    if (newPassword.length < 6) {
+      throw AppException('Password baru minimal 6 karakter.');
+    }
+
+    if (oldPassword == newPassword) {
+      throw AppException('Password baru harus berbeda dari yang lama.');
+    }
+
+    await api.post(
+      'auth/change_password.php',
+      token: session.token,
+      body: {'old_password': oldPassword, 'new_password': newPassword},
+    );
+  }
+}
+
+========================================
+FILE: app\lib\services\dashboard_service.dart
+========================================
+import '../core/format.dart';
+import '../data/app_database.dart';
+import '../data/session.dart';
+import 'app_exception.dart';
+
+class DashboardService {
+  final Session session;
+  DashboardService(this.session);
+
+  Future<Map<String, dynamic>> stats() async {
+    requireAdmin(session);
+    final db = await AppDatabase.instance.db;
+    final today = apiDate(DateTime.now());
+
+    final rows = await db.rawQuery('''
+      SELECT a.status, q.status AS queue_status
+        FROM appointments a
+        JOIN schedules s ON s.id = a.schedule_id
+        LEFT JOIN queues q ON q.appointment_id = a.id
+       WHERE s.date = ?''', [today]);
+
+    final stats = {
+      'date': today,
+      'booking_today': 0,
+      'waiting': 0,
+      'done': 0,
+      'cancelled': 0,
+    };
+    for (final r in rows) {
+      if (r['status'] == 'cancelled') {
+        stats['cancelled'] = (stats['cancelled'] as int) + 1;
+        continue;
+      }
+      stats['booking_today'] = (stats['booking_today'] as int) + 1;
+      if (r['status'] == 'done') {
+        stats['done'] = (stats['done'] as int) + 1;
+      } else if (r['queue_status'] == 'waiting') {
+        stats['waiting'] = (stats['waiting'] as int) + 1;
+      }
+    }
+    return stats;
+  }
+}
+
+========================================
+FILE: app\lib\services\doctor_service.dart
+========================================
+import 'package:sqflite/sqflite.dart';
+
+import '../data/app_database.dart';
+import '../data/session.dart';
+import '../models/doctor.dart';
+import 'app_exception.dart';
+
+class DoctorService {
+  final Session session;
+  DoctorService(this.session);
+
+  Future<List<Doctor>> read() async {
+    requireLogin(session);
+    final db = await AppDatabase.instance.db;
+    final rows = await db.query('doctors', orderBy: 'name');
+    return rows.map(Doctor.fromJson).toList();
+  }
+
+  // id null = tambah baru
+  Future<void> save(int? id, String name, String specialization) async {
+    requireAdmin(session);
+    if (name.isEmpty || specialization.isEmpty) {
+      throw AppException('Nama dan spesialisasi wajib diisi.');
+    }
+    final db = await AppDatabase.instance.db;
+    final values = {'name': name, 'specialization': specialization};
+    if (id == null) {
+      await db.insert('doctors', values);
+    } else {
+      final n = await db.update('doctors', values, where: 'id = ?', whereArgs: [id]);
+      if (n == 0) throw AppException('Dokter tidak ditemukan.');
+    }
+  }
+
+  Future<void> delete(int id) async {
+    requireAdmin(session);
+    final db = await AppDatabase.instance.db;
+    final used = Sqflite.firstIntValue(await db.rawQuery(
+            'SELECT COUNT(*) FROM schedules WHERE doctor_id = ?', [id])) ??
+        0;
+    if (used > 0) {
+      throw AppException(
+          'Dokter ini sudah punya jadwal atau riwayat, tidak dapat dihapus.');
+    }
+    await db.delete('doctors', where: 'id = ?', whereArgs: [id]);
+  }
+}
+
+========================================
+FILE: app\lib\services\patient_service.dart
+========================================
+import '../data/app_database.dart';
+import '../data/session.dart';
+import '../models/patient.dart';
+import 'app_exception.dart';
+
+final _phoneRule = RegExp(r'^\+?[0-9]{8,15}$');
+
+class PatientService {
+  final Session session;
+  PatientService(this.session);
+
+  Future<List<Patient>> read(String search) async {
+    requireAdmin(session);
+    final db = await AppDatabase.instance.db;
+    final like = '%$search%';
+    final rows = await db.rawQuery('''
+      SELECT p.id, p.user_id, p.name, p.phone,
+             (SELECT COUNT(*) FROM appointments a WHERE a.patient_id = p.id) AS total_visits
+        FROM patients p
+       WHERE p.name LIKE ? OR IFNULL(p.phone, '') LIKE ?
+       ORDER BY p.name''', [like, like]);
+    return rows.map(Patient.fromJson).toList();
+  }
+
+  // id null = pasien walk-in baru (tanpa akun)
+  Future<void> save(int? id, String name, String phone) async {
+    requireAdmin(session);
+    if (name.isEmpty) throw AppException('Nama wajib diisi.');
+    if (phone.isNotEmpty && !_phoneRule.hasMatch(phone)) {
+      throw AppException('Nomor HP tidak valid (8-15 angka).');
+    }
+    final db = await AppDatabase.instance.db;
+    final values = {'name': name, 'phone': phone.isEmpty ? null : phone};
+
+    if (id == null) {
+      await db.insert('patients', {...values, 'user_id': null});
+      return;
+    }
+
+    final rows = await db.query('patients',
+        columns: ['user_id'], where: 'id = ?', whereArgs: [id]);
+    if (rows.isEmpty) throw AppException('Pasien tidak ditemukan.');
+    await db.transaction((txn) async {
+      await txn.update('patients', values, where: 'id = ?', whereArgs: [id]);
+      final userId = rows.first['user_id'];
+      if (userId != null) {
+        await txn.update('users', {'name': name},
+            where: 'id = ?', whereArgs: [userId]);
+      }
+    });
+  }
+}
+
+========================================
+FILE: app\lib\services\queue_service.dart
+========================================
+import 'package:sqflite/sqflite.dart';
+
+import '../core/format.dart';
+import '../data/app_database.dart';
+import '../data/session.dart';
+import '../models/queue.dart';
+import 'app_exception.dart';
+
+class QueueService {
+  final Session session;
+  QueueService(this.session);
+
+  // Tiket antrean: nomor, status, nomor yang sedang dipanggil, antrean di depan
+  Future<QueueTicket> read(int appointmentId) async {
+    final me = requireLogin(session);
+    final db = await AppDatabase.instance.db;
+
+    final rows = await db.rawQuery('''
+      SELECT q.id AS queue_id, q.queue_number, q.status,
+             a.id AS appointment_id, a.status AS appointment_status, a.schedule_id,
+             p.user_id, d.name AS doctor_name, d.specialization, s.date, s.time
+        FROM appointments a
+        JOIN queues q    ON q.appointment_id = a.id
+        JOIN patients p  ON p.id = a.patient_id
+        JOIN schedules s ON s.id = a.schedule_id
+        JOIN doctors d   ON d.id = s.doctor_id
+       WHERE a.id = ?''', [appointmentId]);
+
+    if (rows.isEmpty ||
+        (!me.isAdmin && toInt(rows.first['user_id']) != me.id)) {
+      throw AppException('Antrean tidak ditemukan.');
+    }
+    final mine = rows.first;
+
+    final serving = await db.rawQuery('''
+      SELECT q.queue_number FROM queues q
+        JOIN appointments a ON a.id = q.appointment_id
+       WHERE a.schedule_id = ? AND q.status = 'called' AND a.status = 'booked'
+       LIMIT 1''', [mine['schedule_id']]);
+
+    var ahead = 0;
+    if (mine['status'] == 'waiting' && mine['appointment_status'] == 'booked') {
+      ahead = Sqflite.firstIntValue(await db.rawQuery('''
+        SELECT COUNT(*) FROM queues q
+          JOIN appointments a ON a.id = q.appointment_id
+         WHERE a.schedule_id = ? AND a.status = 'booked'
+           AND q.status IN ('waiting','called') AND q.id < ?''',
+              [mine['schedule_id'], mine['queue_id']])) ??
+          0;
+    }
+
+    return QueueTicket.fromJson({
+      ...mine,
+      'now_serving': serving.isEmpty ? null : serving.first['queue_number'],
+      'people_ahead': ahead,
+    });
+  }
+
+  // Admin: called / done / skipped
+  Future<void> updateStatus(int appointmentId, String status) async {
+    requireAdmin(session);
+    if (!['called', 'done', 'skipped'].contains(status)) {
+      throw AppException('Status harus called, done, atau skipped.');
+    }
+    final db = await AppDatabase.instance.db;
+
+    await db.transaction((txn) async {
+      final rows = await txn.query('appointments',
+          columns: ['schedule_id', 'status'],
+          where: 'id = ?',
+          whereArgs: [appointmentId]);
+      if (rows.isEmpty) throw AppException('Booking tidak ditemukan.');
+      if (rows.first['status'] != 'booked') {
+        throw AppException('Booking ini sudah selesai atau dibatalkan.');
+      }
+
+      if (status == 'called') {
+        final other = await txn.rawQuery('''
+          SELECT q.queue_number FROM queues q
+            JOIN appointments a ON a.id = q.appointment_id
+           WHERE a.schedule_id = ? AND q.status = 'called'
+             AND a.status = 'booked' AND a.id <> ?''',
+            [rows.first['schedule_id'], appointmentId]);
+        if (other.isNotEmpty) {
+          throw AppException(
+              'Nomor ${other.first['queue_number']} masih dipanggil. Tekan Selesai atau Lewati dulu.');
+        }
+      }
+
+      await txn.update('queues', {'status': status},
+          where: 'appointment_id = ?', whereArgs: [appointmentId]);
+      if (status == 'done') {
+        await txn.update('appointments', {'status': 'done'},
+            where: 'id = ?', whereArgs: [appointmentId]);
+      }
+    });
+  }
+}
+
+========================================
+FILE: app\lib\services\schedule_service.dart
+========================================
+import 'dart:math';
+
+import 'package:sqflite/sqflite.dart';
+
+import '../core/format.dart';
+import '../data/app_database.dart';
+import '../data/session.dart';
+import '../models/schedule.dart';
+import 'app_exception.dart';
+
+class ScheduleService {
+  final Session session;
+  ScheduleService(this.session);
+
+  // Semua jadwal mulai hari ini, lengkap dengan sisa kuota
+  Future<List<Schedule>> upcoming() async {
+    requireLogin(session);
+    final db = await AppDatabase.instance.db;
+    final rows = await db.rawQuery('''
+      SELECT s.id, s.doctor_id, d.name AS doctor_name, d.specialization,
+             s.date, s.time, s.quota,
+             (SELECT COUNT(*) FROM appointments a
+               WHERE a.schedule_id = s.id AND a.status <> 'cancelled') AS terisi
+        FROM schedules s
+        JOIN doctors d ON d.id = s.doctor_id
+       WHERE s.date >= ?
+       ORDER BY s.date, s.time''', [apiDate(DateTime.now())]);
+    return rows.map((r) {
+      final remaining = max(0, toInt(r['quota']) - toInt(r['terisi']));
+      return Schedule.fromJson({...r, 'remaining': remaining});
+    }).toList();
+  }
+
+  // id null = tambah baru
+  Future<void> save(
+      int? id, int doctorId, String date, String time, int quota) async {
+    requireAdmin(session);
+
+    final parsed = DateTime.tryParse(date);
+    if (parsed == null || apiDate(parsed) != date) {
+      throw AppException('Tanggal tidak valid (format YYYY-MM-DD).');
+    }
+    if (!RegExp(r'^([01]\d|2[0-3]):[0-5]\d$').hasMatch(time)) {
+      throw AppException('Jam tidak valid (format HH:MM).');
+    }
+    if (quota < 1 || quota > 100) {
+      throw AppException('Kuota harus 1 sampai 100.');
+    }
+
+    final db = await AppDatabase.instance.db;
+    final doctor = await db
+        .query('doctors', columns: ['id'], where: 'id = ?', whereArgs: [doctorId]);
+    if (doctor.isEmpty) throw AppException('Dokter tidak ditemukan.');
+
+    final today = apiDate(DateTime.now());
+    final duplicate = Sqflite.firstIntValue(await db.rawQuery(
+            'SELECT COUNT(*) FROM schedules WHERE doctor_id = ? AND date = ? AND time = ? AND id <> ?',
+            [doctorId, date, time, id ?? 0])) ??
+        0;
+    if (duplicate > 0) {
+      throw AppException('Jadwal dokter pada tanggal dan jam itu sudah ada.');
+    }
+
+    final values = {
+      'doctor_id': doctorId,
+      'date': date,
+      'time': time,
+      'quota': quota,
+    };
+
+    if (id == null) {
+      if (date.compareTo(today) < 0) throw AppException('Tanggal sudah lewat.');
+      await db.insert('schedules', values);
+      return;
+    }
+
+    final old = await db.query('schedules', where: 'id = ?', whereArgs: [id]);
+    if (old.isEmpty) throw AppException('Jadwal tidak ditemukan.');
+    final terisi = Sqflite.firstIntValue(await db.rawQuery(
+            "SELECT COUNT(*) FROM appointments WHERE schedule_id = ? AND status <> 'cancelled'",
+            [id])) ??
+        0;
+    final moved = toInt(old.first['doctor_id']) != doctorId ||
+        old.first['date'] != date ||
+        old.first['time'] != time;
+    if (moved && terisi > 0) {
+      throw AppException('Sudah ada booking. Yang boleh diubah hanya kuota.');
+    }
+    if (moved && date.compareTo(today) < 0) {
+      throw AppException('Tanggal sudah lewat.');
+    }
+    if (quota < terisi) {
+      throw AppException('Kuota tidak boleh kurang dari jumlah booking ($terisi).');
+    }
+    await db.update('schedules', values, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<void> delete(int id) async {
+    requireAdmin(session);
+    final db = await AppDatabase.instance.db;
+    final used = Sqflite.firstIntValue(await db.rawQuery(
+            'SELECT COUNT(*) FROM appointments WHERE schedule_id = ?', [id])) ??
+        0;
+    if (used > 0) {
+      throw AppException('Jadwal ini sudah punya riwayat booking, tidak dapat dihapus.');
+    }
+    await db.delete('schedules', where: 'id = ?', whereArgs: [id]);
+  }
+}
+
+========================================
+FILE: app\lib\data\app_database.dart
+========================================
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
+import 'package:path/path.dart' as p;
+import 'package:sqflite/sqflite.dart';
+
+import '../core/format.dart';
+
+String hashPassword(String username, String password) =>
+    sha256.convert(utf8.encode('medqueue|$username|$password')).toString();
+
+// Database SQLite lokal: 6 tabel sesuai desain di proposal
+class AppDatabase {
+  AppDatabase._();
+  static final AppDatabase instance = AppDatabase._();
+
+  Database? _db;
+
+  Future<Database> get db async => _db ??= await _open();
+
+  Future<Database> _open() async {
+    final path = p.join(await getDatabasesPath(), 'medqueue.db');
+    final database = await openDatabase(
+      path,
+      version: 1,
+      onConfigure: (d) => d.execute('PRAGMA foreign_keys = ON'),
+      onCreate: _create,
+    );
+    await _ensureSampleSchedules(database);
+    return database;
+  }
+
+  Future<void> _create(Database d, int version) async {
+    await d.execute('''
+      CREATE TABLE users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        username TEXT NOT NULL UNIQUE,
+        password TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'patient'
+      )''');
+    await d.execute('''
+      CREATE TABLE doctors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        specialization TEXT NOT NULL
+      )''');
+    await d.execute('''
+      CREATE TABLE schedules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        doctor_id INTEGER NOT NULL REFERENCES doctors(id),
+        date TEXT NOT NULL,
+        time TEXT NOT NULL,
+        quota INTEGER NOT NULL DEFAULT 10
+      )''');
+    await d.execute('''
+      CREATE TABLE patients (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER REFERENCES users(id),
+        name TEXT NOT NULL,
+        phone TEXT
+      )''');
+    await d.execute('''
+      CREATE TABLE appointments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        patient_id INTEGER NOT NULL REFERENCES patients(id),
+        schedule_id INTEGER NOT NULL REFERENCES schedules(id),
+        status TEXT NOT NULL DEFAULT 'booked'
+      )''');
+    await d.execute('''
+      CREATE TABLE queues (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        appointment_id INTEGER NOT NULL UNIQUE REFERENCES appointments(id),
+        queue_number TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'waiting'
+      )''');
+
+    // Akun contoh
+    await d.insert('users', {
+      'name': 'Admin Klinik',
+      'username': 'admin',
+      'password': hashPassword('admin', 'admin123'),
+      'role': 'admin',
+    });
+    final pasienId = await d.insert('users', {
+      'name': 'Pasien Uji',
+      'username': 'pasien1',
+      'password': hashPassword('pasien1', 'pasien123'),
+      'role': 'patient',
+    });
+    await d.insert('patients',
+        {'user_id': pasienId, 'name': 'Pasien Uji', 'phone': '081234567890'});
+
+    // Dokter contoh
+    for (final doc in [
+      ['dr. Andi Pratama', 'Umum'],
+      ['drg. Sari Wulandari', 'Gigi'],
+      ['dr. Budi Santoso', 'Umum'],
+    ]) {
+      await d.insert('doctors', {'name': doc[0], 'specialization': doc[1]});
+    }
+  }
+
+  // Kalau tidak ada jadwal mendatang sama sekali (misalnya aplikasi lama
+  // tidak dibuka seminggu), buat jadwal contoh 7 hari ke depan.
+  Future<void> _ensureSampleSchedules(Database d) async {
+    final today = apiDate(DateTime.now());
+    final upcoming = Sqflite.firstIntValue(await d.rawQuery(
+            'SELECT COUNT(*) FROM schedules WHERE date >= ?', [today])) ??
+        0;
+    if (upcoming > 0) return;
+
+    final doctors = await d.query('doctors', columns: ['id'], orderBy: 'id');
+    if (doctors.isEmpty) return;
+
+    final now = DateTime.now();
+    final batch = d.batch();
+    for (var day = 0; day < 7; day++) {
+      final date = apiDate(DateTime(now.year, now.month, now.day + day));
+      batch.insert('schedules', {
+        'doctor_id': doctors[day % doctors.length]['id'],
+        'date': date,
+        'time': '09:00',
+        // hari ke-4 sengaja kuota 1, supaya mudah mencoba status "penuh"
+        'quota': day == 3 ? 1 : 5,
+      });
+      batch.insert('schedules', {
+        'doctor_id': doctors[(day + 1) % doctors.length]['id'],
+        'date': date,
+        'time': '13:00',
+        'quota': 5,
+      });
+    }
+    await batch.commit(noResult: true);
+  }
+}

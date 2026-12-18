@@ -1,0 +1,940 @@
+
+========================================
+FILE: C:\Projects\medqueue\backend\appointments\cancel.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+$user = requireLogin();
+$id = (int)(getInput()['appointment_id'] ?? 0);
+
+$db = getDB();
+$stmt = $db->prepare(
+    'SELECT a.id, a.status, p.user_id, q.status AS queue_status
+       FROM appointments a
+       JOIN patients p ON p.id = a.patient_id
+       LEFT JOIN queues q ON q.appointment_id = a.id
+      WHERE a.id = ?'
+);
+$stmt->execute([$id]);
+$row = $stmt->fetch();
+
+// Pasien hanya boleh membatalkan miliknya sendiri
+if (!$row || ($user['role'] !== 'admin' && (int)$row['user_id'] !== (int)$user['id'])) {
+    fail('Booking tidak ditemukan.', 404);
+}
+if ($row['status'] !== 'booked') fail('Hanya booking berstatus booked yang bisa dibatalkan.', 409);
+if ($row['queue_status'] === 'called') fail('Antrean sedang dipanggil, tidak bisa dibatalkan.', 409);
+
+$db->beginTransaction();
+$db->prepare("UPDATE appointments SET status = 'cancelled' WHERE id = ?")->execute([$id]);
+$db->prepare("UPDATE queues SET status = 'skipped' WHERE appointment_id = ?")->execute([$id]);
+$db->commit();
+
+ok(null, 'Booking dibatalkan.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\appointments\create.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+$user = requirePatient();
+$patient = getPatientForUser((int)$user['id']);
+if (!$patient) fail('Data pasien tidak ditemukan.', 404);
+
+$scheduleId = (int)(getInput()['schedule_id'] ?? 0);
+if ($scheduleId <= 0) fail('schedule_id wajib diisi.');
+
+$db = getDB();
+$db->beginTransaction();
+
+// FOR UPDATE mengunci jadwal, jadi dua booking bersamaan diproses bergantian
+$stmt = $db->prepare('SELECT id, doctor_id, date, time, quota FROM schedules WHERE id = ? FOR UPDATE');
+$stmt->execute([$scheduleId]);
+$schedule = $stmt->fetch();
+
+function batal(PDO $db, string $pesan, int $kode = 409): void {
+    $db->rollBack();
+    fail($pesan, $kode);
+}
+
+if (!$schedule) batal($db, 'Jadwal tidak ditemukan.', 404);
+if ($schedule['date'] < date('Y-m-d')) batal($db, 'Tanggal jadwal sudah lewat.');
+
+$stmt = $db->prepare("SELECT COUNT(*) FROM appointments WHERE schedule_id = ? AND patient_id = ? AND status <> 'cancelled'");
+$stmt->execute([$scheduleId, $patient['id']]);
+if ((int)$stmt->fetchColumn() > 0) batal($db, 'Kamu sudah booking jadwal ini.');
+
+$stmt = $db->prepare("SELECT COUNT(*) FROM appointments WHERE schedule_id = ? AND status <> 'cancelled'");
+$stmt->execute([$scheduleId]);
+if ((int)$stmt->fetchColumn() >= (int)$schedule['quota']) batal($db, 'Kuota jadwal ini sudah penuh.');
+
+// Nomor dihitung dari semua antrean (termasuk yang batal) supaya tidak kembar
+$stmt = $db->prepare('SELECT COUNT(*) FROM queues q JOIN appointments a ON a.id = q.appointment_id WHERE a.schedule_id = ?');
+$stmt->execute([$scheduleId]);
+$queueNumber = sprintf('A%03d', (int)$stmt->fetchColumn() + 1);
+
+$db->prepare("INSERT INTO appointments (patient_id, schedule_id, status) VALUES (?, ?, 'booked')")
+   ->execute([$patient['id'], $scheduleId]);
+$appointmentId = (int)$db->lastInsertId();
+
+$db->prepare("INSERT INTO queues (appointment_id, queue_number, status) VALUES (?, ?, 'waiting')")
+   ->execute([$appointmentId, $queueNumber]);
+
+$stmt = $db->prepare('SELECT name FROM doctors WHERE id = ?');
+$stmt->execute([$schedule['doctor_id']]);
+$doctorName = $stmt->fetchColumn();
+
+$db->commit();
+
+ok([
+    'appointment_id' => $appointmentId,
+    'queue_number'   => $queueNumber,
+    'status'         => 'booked',
+    'doctor_name'    => $doctorName,
+    'date'           => $schedule['date'],
+    'time'           => substr($schedule['time'], 0, 5),
+], 'Booking berhasil.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\appointments\read.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') fail('Gunakan method GET.', 405);
+$user = requireLogin();
+
+$where = [];
+$params = [];
+
+if ($user['role'] === 'admin') {
+    // Admin boleh memfilter
+    if (!empty($_GET['date']))       { $where[] = 's.date = ?';       $params[] = $_GET['date']; }
+    if (!empty($_GET['doctor_id']))  { $where[] = 's.doctor_id = ?';  $params[] = (int)$_GET['doctor_id']; }
+    if (!empty($_GET['patient_id'])) { $where[] = 'a.patient_id = ?'; $params[] = (int)$_GET['patient_id']; }
+} else {
+    // Pasien SELALU dibatasi ke miliknya, apa pun parameternya
+    $where[] = 'p.user_id = ?';
+    $params[] = $user['id'];
+}
+
+$sql = 'SELECT a.id, a.schedule_id, a.status, p.name AS patient_name,
+               d.name AS doctor_name, d.specialization, s.date, s.time,
+               q.queue_number, q.status AS queue_status
+          FROM appointments a
+          JOIN patients p  ON p.id = a.patient_id
+          JOIN schedules s ON s.id = a.schedule_id
+          JOIN doctors d   ON d.id = s.doctor_id
+          LEFT JOIN queues q ON q.appointment_id = a.id';
+if ($where) $sql .= ' WHERE ' . implode(' AND ', $where);
+$sql .= ' ORDER BY s.date DESC, s.time, q.id';
+
+$stmt = getDB()->prepare($sql);
+$stmt->execute($params);
+
+$rows = $stmt->fetchAll();
+foreach ($rows as &$r) $r['time'] = substr($r['time'], 0, 5);
+unset($r);
+
+ok($rows);
+
+========================================
+FILE: C:\Projects\medqueue\backend\auth\change_password.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+
+$user = requireLogin();
+$in = getInput();
+$old = (string)($in['old_password'] ?? '');
+$new = (string)($in['new_password'] ?? '');
+
+if ($old === '' || $new === '') fail('Password lama dan baru wajib diisi.');
+if (strlen($new) < 6) fail('Password baru minimal 6 karakter.');
+if ($old === $new) fail('Password baru harus berbeda dari yang lama.');
+
+$db = getDB();
+$stmt = $db->prepare('SELECT password FROM users WHERE id = ?');
+$stmt->execute([$user['id']]);
+$row = $stmt->fetch();
+
+if (!$row || !password_verify($old, $row['password'])) {
+    fail('Password lama salah.', 401);
+}
+
+$db->prepare('UPDATE users SET password = ? WHERE id = ?')
+   ->execute([password_hash($new, PASSWORD_DEFAULT), $user['id']]);
+
+ok(null, 'Password berhasil diubah.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\auth\login.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+
+$in = getInput();
+$username = trim($in['username'] ?? '');
+$password = (string)($in['password'] ?? '');
+
+if ($username === '' || $password === '') {
+    fail('Username dan password wajib diisi.');
+}
+
+$db = getDB();
+$stmt = $db->prepare('SELECT id, name, username, password, role FROM users WHERE username = ?');
+$stmt->execute([$username]);
+$user = $stmt->fetch();
+
+if (!$user || !password_verify($password, $user['password'])) {
+    fail('Username atau password salah.', 401);
+}
+
+$patient = getPatientForUser((int)$user['id']);
+
+ok([
+    'token'      => issueToken((int)$user['id']),
+    'user'       => [
+        'id'       => (int)$user['id'],
+        'name'     => $user['name'],
+        'username' => $user['username'],
+        'role'     => $user['role'],
+    ],
+    'patient_id' => $patient ? (int)$patient['id'] : null,
+    'phone'      => $patient['phone'] ?? null,
+], 'Login berhasil.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\auth\register.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+
+$in = getInput();
+$name     = trim($in['name'] ?? '');
+$username = trim($in['username'] ?? '');
+$password = (string)($in['password'] ?? '');
+$phone    = trim($in['phone'] ?? '');
+
+if ($name === '' || $username === '' || $password === '') {
+    fail('Nama, username, dan password wajib diisi.');
+}
+if (strlen($password) < 6) {
+    fail('Password minimal 6 karakter.');
+}
+if (!preg_match('/^[A-Za-z0-9_.]{3,50}$/', $username)) {
+    fail('Username 3-50 karakter: huruf, angka, titik, atau underscore.');
+}
+
+$db = getDB();
+
+$cek = $db->prepare('SELECT id FROM users WHERE username = ?');
+$cek->execute([$username]);
+if ($cek->fetch()) {
+    fail('Username sudah dipakai.', 409);
+}
+
+try {
+    $db->beginTransaction();
+
+    // Role SELALU patient. Client tidak boleh menentukan role.
+    $u = $db->prepare('INSERT INTO users (name, username, password, role) VALUES (?, ?, ?, "patient")');
+    $u->execute([$name, $username, password_hash($password, PASSWORD_DEFAULT)]);
+    $userId = (int)$db->lastInsertId();
+
+    $p = $db->prepare('INSERT INTO patients (user_id, name, phone) VALUES (?, ?, ?)');
+    $p->execute([$userId, $name, $phone !== '' ? $phone : null]);
+    $patientId = (int)$db->lastInsertId();
+
+    $db->commit();
+} catch (Throwable $e) {
+    if ($db->inTransaction()) $db->rollBack();
+    fail('Gagal mendaftar: ' . $e->getMessage(), 500);
+}
+
+ok([
+    'user_id'    => $userId,
+    'patient_id' => $patientId,
+], 'Registrasi berhasil. Silakan login.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\auth\update_profile.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+
+$user = requireLogin();
+$in = getInput();
+$patient = getPatientForUser((int)$user['id']);
+
+$name = trim($in['name'] ?? '');
+$phone = array_key_exists('phone', $in) ? trim((string)$in['phone']) : ($patient['phone'] ?? '');
+
+if ($name === '') fail('Nama wajib diisi.');
+if ($phone !== '' && !preg_match('/^\+?[0-9]{8,15}$/', $phone)) {
+    fail('Nomor HP tidak valid (8-15 angka).');
+}
+
+$db = getDB();
+$db->beginTransaction();
+try {
+    $db->prepare('UPDATE users SET name = ? WHERE id = ?')
+       ->execute([$name, $user['id']]);
+    if ($patient) {
+        $db->prepare('UPDATE patients SET name = ?, phone = ? WHERE id = ?')
+           ->execute([$name, $phone, $patient['id']]);
+    }
+    $db->commit();
+} catch (Throwable $e) {
+    $db->rollBack();
+    fail('Gagal menyimpan profil.', 500);
+}
+
+ok([
+    'id'         => (int)$user['id'],
+    'name'       => $name,
+    'username'   => $user['username'],
+    'role'       => $user['role'],
+    'patient_id' => $patient ? (int)$patient['id'] : null,
+    'phone'      => $patient ? $phone : null,
+], 'Profil berhasil diperbarui.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\config\database.php
+========================================
+<?php
+// Koneksi PDO ke MySQL (XAMPP default: user root, tanpa password)
+function getDB(): PDO {
+    static $pdo = null;
+    if ($pdo === null) {
+        $host = 'localhost';
+        $db   = 'medqueue';
+        $user = 'root';
+        $pass = '';
+        $dsn  = "mysql:host=$host;dbname=$db;charset=utf8mb4";
+        $pdo = new PDO($dsn, $user, $pass, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+            PDO::ATTR_EMULATE_PREPARES   => false,
+        ]);
+    }
+    return $pdo;
+}
+
+========================================
+FILE: C:\Projects\medqueue\backend\dashboard\stats.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') fail('Gunakan method GET.', 405);
+requireAdmin();
+
+$today = date('Y-m-d');
+$stmt = getDB()->prepare(
+    'SELECT a.status, q.status AS queue_status
+       FROM appointments a
+       JOIN schedules s ON s.id = a.schedule_id
+       LEFT JOIN queues q ON q.appointment_id = a.id
+      WHERE s.date = ?'
+);
+$stmt->execute([$today]);
+
+$stats = ['date' => $today, 'booking_today' => 0, 'waiting' => 0, 'done' => 0, 'cancelled' => 0];
+foreach ($stmt->fetchAll() as $r) {
+    if ($r['status'] === 'cancelled') { $stats['cancelled']++; continue; }
+    $stats['booking_today']++;
+    if ($r['status'] === 'done') $stats['done']++;
+    elseif ($r['queue_status'] === 'waiting') $stats['waiting']++;
+}
+ok($stats);
+
+========================================
+FILE: C:\Projects\medqueue\backend\doctors\create.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$in   = getInput();
+$name = trim($in['name'] ?? '');
+$spec = trim($in['specialization'] ?? '');
+
+if ($name === '' || $spec === '') fail('Nama dan spesialisasi wajib diisi.');
+
+$db = getDB();
+$db->prepare('INSERT INTO doctors (name, specialization) VALUES (?, ?)')
+   ->execute([$name, $spec]);
+
+ok([
+    'id'             => (int)$db->lastInsertId(),
+    'name'           => $name,
+    'specialization' => $spec,
+], 'Dokter berhasil ditambahkan.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\doctors\delete.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$in = getInput();
+$id = (int)($in['id'] ?? 0);
+if ($id <= 0) fail('ID dokter wajib diisi.');
+
+$db = getDB();
+$cek = $db->prepare('SELECT id FROM doctors WHERE id = ?');
+$cek->execute([$id]);
+if (!$cek->fetch()) fail('Dokter tidak ditemukan.', 404);
+
+// Dokter yang sudah punya jadwal/riwayat tidak boleh dihapus
+$jadwal = $db->prepare('SELECT COUNT(*) FROM schedules WHERE doctor_id = ?');
+$jadwal->execute([$id]);
+if ((int)$jadwal->fetchColumn() > 0) {
+    fail('Dokter ini sudah punya jadwal atau riwayat, tidak dapat dihapus.', 409);
+}
+
+$db->prepare('DELETE FROM doctors WHERE id = ?')->execute([$id]);
+ok(null, 'Dokter berhasil dihapus.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\doctors\read.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+
+$specialization = trim($_GET['specialization'] ?? '');
+
+$db = getDB();
+if ($specialization !== '') {
+    $stmt = $db->prepare('SELECT id, name, specialization FROM doctors WHERE specialization = ? ORDER BY name');
+    $stmt->execute([$specialization]);
+} else {
+    $stmt = $db->query('SELECT id, name, specialization FROM doctors ORDER BY name');
+}
+
+ok($stmt->fetchAll(), '');
+
+========================================
+FILE: C:\Projects\medqueue\backend\doctors\update.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$in   = getInput();
+$id   = (int)($in['id'] ?? 0);
+$name = trim($in['name'] ?? '');
+$spec = trim($in['specialization'] ?? '');
+
+if ($id <= 0) fail('ID dokter wajib diisi.');
+if ($name === '' || $spec === '') fail('Nama dan spesialisasi wajib diisi.');
+
+$db = getDB();
+$cek = $db->prepare('SELECT id FROM doctors WHERE id = ?');
+$cek->execute([$id]);
+if (!$cek->fetch()) fail('Dokter tidak ditemukan.', 404);
+
+$db->prepare('UPDATE doctors SET name = ?, specialization = ? WHERE id = ?')
+   ->execute([$name, $spec, $id]);
+
+ok(['id' => $id, 'name' => $name, 'specialization' => $spec], 'Dokter berhasil diperbarui.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\helpers\auth.php
+========================================
+<?php
+// Helper login & role. Dipakai Angel DAN Calista.
+// Cara kerja: login.php mengeluarkan token bertanda tangan (HMAC).
+// Flutter mengirim token itu di header:  X-Auth-Token: <token>
+// Setiap endpoint memanggil requireLogin() / requireAdmin() / requirePatient().
+// Role dibaca dari DATABASE, bukan dari kiriman client, jadi tidak bisa dipalsukan.
+
+require_once __DIR__ . '/response.php';
+require_once __DIR__ . '/../config/database.php';
+
+// GANTI string ini dengan acak panjang milikmu sendiri sebelum demo.
+const AUTH_SECRET = '[REDACTED]';
+const TOKEN_TTL   = 60 * 60 * 24 * 7; // 7 hari
+
+function issueToken(int $userId): string {
+    $payload = $userId . '|' . (time() + TOKEN_TTL);
+    $sig = hash_hmac('sha256', $payload, AUTH_SECRET);
+    return rtrim(strtr(base64_encode($payload), '+/', '-_'), '=') . '.' . $sig;
+}
+
+function readTokenFromRequest(): ?string {
+    if (!empty($_SERVER['HTTP_X_AUTH_TOKEN'])) {
+        return trim($_SERVER['HTTP_X_AUTH_TOKEN']);
+    }
+    $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
+    if (stripos($auth, 'Bearer ') === 0) {
+        return trim(substr($auth, 7));
+    }
+    return null;
+}
+
+function verifyToken(string $token): ?int {
+    $parts = explode('.', $token);
+    if (count($parts) !== 2) return null;
+    $payload = base64_decode(strtr($parts[0], '-_', '+/'), true);
+    if ($payload === false) return null;
+    $expected = hash_hmac('sha256', $payload, AUTH_SECRET);
+    if (!hash_equals($expected, $parts[1])) return null;
+    [$userId, $exp] = array_pad(explode('|', $payload), 2, null);
+    if (!ctype_digit((string)$userId) || (int)$exp < time()) return null;
+    return (int)$userId;
+}
+
+// Mengembalikan baris user (id, name, username, role) atau menghentikan request dengan 401.
+function requireLogin(): array {
+    $token = readTokenFromRequest();
+    if (!$token) fail('Belum login. Kirim header X-Auth-Token.', 401);
+    $userId = verifyToken($token);
+    if (!$userId) fail('Sesi tidak valid atau sudah habis. Silakan login ulang.', 401);
+
+    $stmt = getDB()->prepare('SELECT id, name, username, role FROM users WHERE id = ?');
+    $stmt->execute([$userId]);
+    $user = $stmt->fetch();
+    if (!$user) fail('Akun tidak ditemukan.', 401);
+    return $user;
+}
+
+function requireAdmin(): array {
+    $user = requireLogin();
+    if ($user['role'] !== 'admin') fail('Akses ditolak. Hanya admin.', 403);
+    return $user;
+}
+
+function requirePatient(): array {
+    $user = requireLogin();
+    if ($user['role'] !== 'patient') fail('Akses ditolak. Hanya pasien.', 403);
+    return $user;
+}
+
+// Ambil baris patients milik user yang login (untuk booking, riwayat, dll).
+function getPatientForUser(int $userId): ?array {
+    $stmt = getDB()->prepare('SELECT id, user_id, name, phone FROM patients WHERE user_id = ?');
+    $stmt->execute([$userId]);
+    return $stmt->fetch() ?: null;
+}
+
+========================================
+FILE: C:\Projects\medqueue\backend\helpers\response.php
+========================================
+<?php
+// Format JSON seragam: {"success": true/false, "data": ..., "message": ""}
+date_default_timezone_set('Asia/Jakarta'); // supaya "hari ini" sesuai WIB
+header('Content-Type: application/json; charset=utf-8');
+header('Access-Control-Allow-Origin: *');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Auth-Token');
+header('Access-Control-Allow-Methods: GET, POST, OPTIONS');
+
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+// Error tak terduga (mis. database mati) tetap dibalas sebagai JSON
+set_exception_handler(function (Throwable $e) {
+    error_log($e->getMessage());
+    jsonResponse(false, null, 'Terjadi kesalahan di server.', 500);
+});
+
+function jsonResponse(bool $success, $data = null, string $message = '', int $code = 200): void {
+    http_response_code($code);
+    echo json_encode([
+        'success' => $success,
+        'data'    => $data,
+        'message' => $message,
+    ], JSON_UNESCAPED_UNICODE);
+    exit;
+}
+
+function ok($data = null, string $message = ''): void {
+    jsonResponse(true, $data, $message, 200);
+}
+
+function fail(string $message, int $code = 400, $data = null): void {
+    jsonResponse(false, $data, $message, $code);
+}
+
+// Baca body JSON; fallback ke $_POST (untuk form-data di Postman)
+function getInput(): array {
+    $raw = file_get_contents('php://input');
+    $json = json_decode($raw, true);
+    if (is_array($json)) {
+        return $json;
+    }
+    return $_POST ?: [];
+}
+
+========================================
+FILE: C:\Projects\medqueue\backend\patients\create.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$in = getInput();
+$name = trim($in['name'] ?? '');
+$phone = trim($in['phone'] ?? '');
+
+if ($name === '') fail('Nama wajib diisi.');
+if ($phone !== '' && !preg_match('/^\+?[0-9]{8,15}$/', $phone)) fail('Nomor HP tidak valid (8-15 angka).');
+
+// Pasien walk-in: tidak punya akun (user_id NULL)
+$db = getDB();
+$db->prepare('INSERT INTO patients (user_id, name, phone) VALUES (NULL, ?, ?)')
+   ->execute([$name, $phone !== '' ? $phone : null]);
+
+ok(['id' => (int)$db->lastInsertId()], 'Pasien berhasil ditambahkan.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\patients\read.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') fail('Gunakan method GET.', 405);
+requireAdmin();
+
+$search = trim($_GET['search'] ?? '');
+$like = '%' . $search . '%';
+
+$stmt = getDB()->prepare(
+    'SELECT p.id, p.user_id, p.name, p.phone,
+            (SELECT COUNT(*) FROM appointments a WHERE a.patient_id = p.id) AS total_visits
+       FROM patients p
+      WHERE p.name LIKE ? OR p.phone LIKE ?
+      ORDER BY p.name'
+);
+$stmt->execute([$like, $like]);
+ok($stmt->fetchAll());
+
+
+
+
+
+
+========================================
+FILE: C:\Projects\medqueue\backend\patients\update.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$in = getInput();
+$id = (int)($in['id'] ?? 0);
+$name = trim($in['name'] ?? '');
+$phone = trim($in['phone'] ?? '');
+
+if ($name === '') fail('Nama wajib diisi.');
+if ($phone !== '' && !preg_match('/^\+?[0-9]{8,15}$/', $phone)) fail('Nomor HP tidak valid (8-15 angka).');
+
+$db = getDB();
+$stmt = $db->prepare('SELECT user_id FROM patients WHERE id = ?');
+$stmt->execute([$id]);
+$patient = $stmt->fetch();
+if (!$patient) fail('Pasien tidak ditemukan.', 404);
+
+$db->beginTransaction();
+$db->prepare('UPDATE patients SET name = ?, phone = ? WHERE id = ?')
+   ->execute([$name, $phone !== '' ? $phone : null, $id]);
+if ($patient['user_id']) {
+    $db->prepare('UPDATE users SET name = ? WHERE id = ?')->execute([$name, $patient['user_id']]);
+}
+$db->commit();
+
+ok(['id' => $id], 'Data pasien diperbarui.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\ping.php
+========================================
+<?php
+// Tes cepat: buka http://IP-SERVER/medqueue_api/ping.php di browser HP.
+// Kalau muncul "db":"connected", server + database beres.
+require_once __DIR__ . '/helpers/response.php';
+require_once __DIR__ . '/config/database.php';
+
+try {
+    getDB()->query('SELECT 1');
+    ok(['db' => 'connected', 'time' => date('c')], 'MedQueue API hidup.');
+} catch (Throwable $e) {
+    fail('Database tidak terhubung: ' . $e->getMessage(), 500);
+}
+
+========================================
+FILE: C:\Projects\medqueue\backend\queues\read.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') fail('Gunakan method GET.', 405);
+$user = requireLogin();
+$id = (int)($_GET['appointment_id'] ?? 0);
+
+$db = getDB();
+$stmt = $db->prepare(
+    'SELECT q.id AS queue_id, q.queue_number, q.status, a.id AS appointment_id,
+            a.status AS appointment_status, a.schedule_id, p.user_id,
+            d.name AS doctor_name, s.date, s.time
+       FROM appointments a
+       JOIN queues q    ON q.appointment_id = a.id
+       JOIN patients p  ON p.id = a.patient_id
+       JOIN schedules s ON s.id = a.schedule_id
+       JOIN doctors d   ON d.id = s.doctor_id
+      WHERE a.id = ?'
+);
+$stmt->execute([$id]);
+$me = $stmt->fetch();
+
+if (!$me || ($user['role'] !== 'admin' && (int)$me['user_id'] !== (int)$user['id'])) {
+    fail('Antrean tidak ditemukan.', 404);
+}
+
+$stmt = $db->prepare(
+    "SELECT q.queue_number FROM queues q
+       JOIN appointments a ON a.id = q.appointment_id
+      WHERE a.schedule_id = ? AND q.status = 'called' AND a.status = 'booked'
+      LIMIT 1"
+);
+$stmt->execute([$me['schedule_id']]);
+$nowServing = $stmt->fetchColumn() ?: null;
+
+$ahead = 0;
+if ($me['status'] === 'waiting' && $me['appointment_status'] === 'booked') {
+    $stmt = $db->prepare(
+        "SELECT COUNT(*) FROM queues q
+           JOIN appointments a ON a.id = q.appointment_id
+          WHERE a.schedule_id = ? AND a.status = 'booked'
+            AND q.status IN ('waiting','called') AND q.id < ?"
+    );
+    $stmt->execute([$me['schedule_id'], $me['queue_id']]);
+    $ahead = (int)$stmt->fetchColumn();
+}
+
+ok([
+    'appointment_id'     => (int)$me['appointment_id'],
+    'queue_number'       => $me['queue_number'],
+    'status'             => $me['status'],
+    'appointment_status' => $me['appointment_status'],
+    'now_serving'        => $nowServing,
+    'people_ahead'       => $ahead,
+    'doctor_name'        => $me['doctor_name'],
+    'date'               => $me['date'],
+    'time'               => substr($me['time'], 0, 5),
+]);
+
+========================================
+FILE: C:\Projects\medqueue\backend\queues\update_status.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$in = getInput();
+$id = (int)($in['appointment_id'] ?? 0);
+$status = (string)($in['status'] ?? '');
+if (!in_array($status, ['called', 'done', 'skipped'], true)) fail('Status harus called, done, atau skipped.');
+
+$db = getDB();
+$stmt = $db->prepare('SELECT id, schedule_id, status FROM appointments WHERE id = ?');
+$stmt->execute([$id]);
+$app = $stmt->fetch();
+if (!$app) fail('Booking tidak ditemukan.', 404);
+if ($app['status'] !== 'booked') fail('Booking ini sudah selesai atau dibatalkan.', 409);
+
+$db->beginTransaction();
+$db->prepare('SELECT id FROM schedules WHERE id = ? FOR UPDATE')->execute([$app['schedule_id']]);
+
+if ($status === 'called') {
+    $stmt = $db->prepare(
+        "SELECT q.queue_number FROM queues q
+           JOIN appointments a ON a.id = q.appointment_id
+          WHERE a.schedule_id = ? AND q.status = 'called' AND a.status = 'booked' AND a.id <> ?"
+    );
+    $stmt->execute([$app['schedule_id'], $id]);
+    $lain = $stmt->fetchColumn();
+    if ($lain) {
+        $db->rollBack();
+        fail("Nomor $lain masih dipanggil. Tekan Selesai atau Lewati dulu.", 409);
+    }
+}
+
+$db->prepare('UPDATE queues SET status = ? WHERE appointment_id = ?')->execute([$status, $id]);
+if ($status === 'done') {
+    $db->prepare("UPDATE appointments SET status = 'done' WHERE id = ?")->execute([$id]);
+}
+$db->commit();
+
+ok(null, 'Status antrean diperbarui.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\schedules\create.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+require_once __DIR__ . '/validate.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+[$doctorId, $date, $time, $quota] = readScheduleInput(getInput());
+if ($date < date('Y-m-d')) fail('Tanggal sudah lewat.');
+
+$db = getDB();
+$cek = $db->prepare('SELECT id FROM schedules WHERE doctor_id = ? AND date = ? AND time = ?');
+$cek->execute([$doctorId, $date, $time]);
+if ($cek->fetch()) fail('Jadwal dokter pada tanggal dan jam itu sudah ada.', 409);
+
+$db->prepare('INSERT INTO schedules (doctor_id, date, time, quota) VALUES (?, ?, ?, ?)')
+   ->execute([$doctorId, $date, $time, $quota]);
+
+ok(['id' => (int)$db->lastInsertId()], 'Jadwal berhasil ditambahkan.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\schedules\delete.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$id = (int)(getInput()['id'] ?? 0);
+$db = getDB();
+
+$cek = $db->prepare('SELECT id FROM schedules WHERE id = ?');
+$cek->execute([$id]);
+if (!$cek->fetch()) fail('Jadwal tidak ditemukan.', 404);
+
+$stmt = $db->prepare('SELECT COUNT(*) FROM appointments WHERE schedule_id = ?');
+$stmt->execute([$id]);
+if ((int)$stmt->fetchColumn() > 0) fail('Jadwal ini sudah punya riwayat booking, tidak dapat dihapus.', 409);
+
+$db->prepare('DELETE FROM schedules WHERE id = ?')->execute([$id]);
+ok(null, 'Jadwal berhasil dihapus.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\schedules\read.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') fail('Gunakan method GET.', 405);
+requireLogin();
+
+$date = trim($_GET['date'] ?? '');
+
+// Tanpa ?date= : semua jadwal mulai hari ini (untuk kalender)
+$where = $date !== '' ? 's.date = ?' : 's.date >= ?';
+$param = $date !== '' ? $date : date('Y-m-d');
+
+$stmt = getDB()->prepare(
+    "SELECT s.id, s.doctor_id, d.name AS doctor_name, d.specialization,
+            s.date, s.time, s.quota,
+            (SELECT COUNT(*) FROM appointments a
+              WHERE a.schedule_id = s.id AND a.status <> 'cancelled') AS terisi
+       FROM schedules s
+       JOIN doctors d ON d.id = s.doctor_id
+      WHERE $where
+      ORDER BY s.date, s.time"
+);
+$stmt->execute([$param]);
+
+$rows = [];
+foreach ($stmt->fetchAll() as $r) {
+    $r['remaining'] = max(0, (int)$r['quota'] - (int)$r['terisi']);
+    $r['time'] = substr($r['time'], 0, 5);
+    unset($r['terisi']);
+    $rows[] = $r;
+}
+ok($rows);
+
+========================================
+FILE: C:\Projects\medqueue\backend\schedules\update.php
+========================================
+<?php
+require_once __DIR__ . '/../helpers/auth.php';
+require_once __DIR__ . '/validate.php';
+
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') fail('Gunakan method POST.', 405);
+requireAdmin();
+
+$in = getInput();
+$id = (int)($in['id'] ?? 0);
+[$doctorId, $date, $time, $quota] = readScheduleInput($in);
+
+$db = getDB();
+$stmt = $db->prepare('SELECT doctor_id, date, time FROM schedules WHERE id = ?');
+$stmt->execute([$id]);
+$old = $stmt->fetch();
+if (!$old) fail('Jadwal tidak ditemukan.', 404);
+
+$stmt = $db->prepare("SELECT COUNT(*) FROM appointments WHERE schedule_id = ? AND status <> 'cancelled'");
+$stmt->execute([$id]);
+$terisi = (int)$stmt->fetchColumn();
+
+$pindah = (int)$old['doctor_id'] !== $doctorId || $old['date'] !== $date || $old['time'] !== $time;
+if ($pindah && $terisi > 0) fail('Sudah ada booking. Yang boleh diubah hanya kuota.', 409);
+if ($pindah && $date < date('Y-m-d')) fail('Tanggal sudah lewat.');
+if ($quota < $terisi) fail("Kuota tidak boleh kurang dari jumlah booking ($terisi).", 409);
+
+$cek = $db->prepare('SELECT id FROM schedules WHERE doctor_id = ? AND date = ? AND time = ? AND id <> ?');
+$cek->execute([$doctorId, $date, $time, $id]);
+if ($cek->fetch()) fail('Jadwal dokter pada tanggal dan jam itu sudah ada.', 409);
+
+$db->prepare('UPDATE schedules SET doctor_id = ?, date = ?, time = ?, quota = ? WHERE id = ?')
+   ->execute([$doctorId, $date, $time, $quota, $id]);
+
+ok(['id' => $id], 'Jadwal berhasil diperbarui.');
+
+========================================
+FILE: C:\Projects\medqueue\backend\schedules\validate.php
+========================================
+<?php
+// Validasi bersama untuk create.php dan update.php
+function readScheduleInput(array $in): array {
+    $doctorId = (int)($in['doctor_id'] ?? 0);
+    $date     = trim((string)($in['date'] ?? ''));
+    $time     = substr(trim((string)($in['time'] ?? '')), 0, 5);
+    $quota    = (int)($in['quota'] ?? 0);
+
+    $d = DateTime::createFromFormat('Y-m-d', $date);
+    if (!$d || $d->format('Y-m-d') !== $date) fail('Tanggal tidak valid (format YYYY-MM-DD).');
+    if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $time)) fail('Jam tidak valid (format HH:MM).');
+    if ($quota < 1 || $quota > 100) fail('Kuota harus 1 sampai 100.');
+
+    $cek = getDB()->prepare('SELECT id FROM doctors WHERE id = ?');
+    $cek->execute([$doctorId]);
+    if (!$cek->fetch()) fail('Dokter tidak ditemukan.', 404);
+
+    return [$doctorId, $date, $time . ':00', $quota];
+}

@@ -1,18 +1,21 @@
 <?php
 require_once __DIR__ . '/../helpers/auth.php';
 
-// Sementara terbuka tanpa login supaya mudah dites dari browser HP (tes server bersama).
-// Setelah server stabil, aktifkan baris di bawah sesuai kontrak API (akses: Login):
-// requireLogin();
+if ($_SERVER['REQUEST_METHOD'] !== 'GET') fail('Gunakan method GET.', 405);
+requireLogin();
 
 $specialization = trim($_GET['specialization'] ?? '');
-
 $db = getDB();
+
 if ($specialization !== '') {
-    $stmt = $db->prepare('SELECT id, name, specialization FROM doctors WHERE specialization = ? ORDER BY name');
+    $stmt = $db->prepare(
+        'SELECT id, name, specialization FROM doctors WHERE specialization = ? ORDER BY name'
+    );
     $stmt->execute([$specialization]);
 } else {
-    $stmt = $db->query('SELECT id, name, specialization FROM doctors ORDER BY name');
+    $stmt = $db->query(
+        'SELECT id, name, specialization FROM doctors ORDER BY name'
+    );
 }
 
-ok($stmt->fetchAll(), '');
+ok($stmt->fetchAll());
